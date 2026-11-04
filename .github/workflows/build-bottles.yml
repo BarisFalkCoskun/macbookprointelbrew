@@ -58,8 +58,9 @@ jobs:
           done
           brew tap --force homebrew/core
           # The image ships python.org Python; its /usr/local/bin links
-          # (python3.13, pip3.13, ...) block linking our python@3.x bottles.
-          find /usr/local/bin -lname '/Library/Frameworks/Python.framework/*' -print -delete
+          # (python3.13, pip3.13, ...; relative, ../../../Library/...) block linking
+          # our python@3.x bottles.
+          find /usr/local/bin -lname '*Library/Frameworks/Python.framework/*' -print -delete
 
       - name: Ensure the bottles release exists
         run: |
