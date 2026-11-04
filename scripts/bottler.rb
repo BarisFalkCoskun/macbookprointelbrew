@@ -135,6 +135,11 @@ end
 
 # --- Published bottles: assets + index.json on the "bottles" release --------
 
+# macOS's own curl, not whatever `curl` is on PATH: the runner links Homebrew's
+# curl into /usr/local/bin, and it breaks whenever one of its libraries is
+# uninstalled for a rebuild (e.g. libnghttp2).
+CURL = "/usr/bin/curl"
+
 def asset_url(asset) = "https://github.com/#{REPO}/releases/download/#{RELEASE}/#{asset}"
 
 # { "bottles" => { name => {pkg_version, filename, asset, sha256, built_at} },
@@ -143,7 +148,7 @@ def fetch_index
   data = Dir.mktmpdir do |dir|
     path = File.join(dir, "index.json")
     # Without -f, HTTP errors aren't curl errors, so --retry-all-errors only retries network failures.
-    code = read("curl", "-sSL", "--retry", "5", "--retry-delay", "20", "--retry-all-errors",
+    code = read(CURL, "-sSL", "--retry", "5", "--retry-delay", "20", "--retry-all-errors",
                 "-o", path, "-w", "%{http_code}", "#{asset_url("index.json")}?t=#{Time.now.to_i}")
     if code == "200" then JSON.parse(File.read(path))
     elsif code == "404" then {} # nothing published yet
@@ -259,7 +264,7 @@ def pour(entry, index)
   unless File.exist?(path) && Digest::SHA256.file(path).hexdigest == rec["sha256"]
     # Keep retrying for ~2 min: a runner DNS outage outlasted --retry 3's default ~7 s backoff.
     # --retry-all-errors also covers dropped connections (exit 7/56), which --retry gives up on.
-    run!("curl", "-fL", "--retry", "5", "--retry-delay", "20", "--retry-all-errors", "-o", path, asset_url(rec["asset"]))
+    run!(CURL, "-fL", "--retry", "5", "--retry-delay", "20", "--retry-all-errors", "-o", path, asset_url(rec["asset"]))
     unless Digest::SHA256.file(path).hexdigest == rec["sha256"]
       FileUtils.rm_f(path)
       raise "checksum mismatch for #{rec["asset"]}"
@@ -303,10 +308,24 @@ def edit_formula(name)
   File.write(path, edited)
 end
 
+# Clears the way for `brew install --build-bottle`, which does nothing if the
+# formula is already installed. Uninstalling is risky for formulae that brew's
+# own curl links against (libnghttp2, openssl@3, ...): once they're gone, curl
+# can't start and brew can no longer download the formula's source.
+def prepare_rebuild(entry)
+  name = entry.name
+  return unless entry.installed
+
+  # Download the source while brewed curl still works: uninstalling `name`
+  # can break curl (e.g. libnghttp2), and the build then finds it cached.
+  run!("brew", "fetch", "--build-from-source", name)
+  run!("brew", "uninstall", "--ignore-dependencies", "--force", name)
+end
+
 def build_bottle(entry, index, timeout:)
   name = entry.name
-  run!("brew", "uninstall", "--ignore-dependencies", "--force", name) if entry.installed
-  edit_formula(name)
+  edit_formula(name) # before any fetch, so a pre-download sees the edited formula
+  prepare_rebuild(entry)
   # --overwrite: the runner image ships its own copies of some tools (e.g.
   # /usr/local/bin/vcpkg), which would otherwise make `brew link` fail.
   run!("brew", "install", "--build-bottle", "--overwrite", name, timeout:)
@@ -441,7 +460,7 @@ end
 def github_api(method, path, body = nil)
   token = read("security", "find-generic-password", "-s", "ibrew", "-a", REPO, "-w").strip
   # The token goes through stdin so it never shows up in `ps`.
-  args = ["curl", "-fsS", "-X", method, "-H", "Accept: application/vnd.github+json", "--config", "-"]
+  args = [CURL, "-fsS", "-X", method, "-H", "Accept: application/vnd.github+json", "--config", "-"]
   args += ["-d", JSON.generate(body)] if body
   out = read(*args, "https://api.github.com/repos/#{REPO}#{path}",
              stdin: "header = \"Authorization: Bearer #{token}\"\n")
